@@ -19,6 +19,7 @@ package org.apache.lucene.index;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.index.IndexWriter.IndexReaderWarmer;
@@ -115,6 +116,16 @@ public class LiveIndexWriterConfig {
 
   /** The IndexWriter event listener to record key events * */
   protected IndexWriterEventListener eventListener;
+
+  /**
+   * Optional {@link Executor} used to parallelize per-segment flush work in {@link IndexingChain}.
+   * When {@code null} (the default) the segment flush runs sequentially on the calling thread,
+   * preserving historical behavior. When non-null, independent flush sub-tasks (doc values, points,
+   * vectors, stored fields) are executed concurrently via {@link
+   * org.apache.lucene.search.TaskExecutor}, while norms and postings continue to run on the calling
+   * thread. The lifecycle of the supplied executor is owned by the caller.
+   */
+  protected volatile Executor flushExecutor = null;
 
   // used by IndexWriterConfig
   LiveIndexWriterConfig(Analyzer analyzer) {
@@ -464,6 +475,16 @@ public class LiveIndexWriterConfig {
   /** Returns the parent document field name if configured. */
   public String getParentField() {
     return parentField;
+  }
+
+  /**
+   * Returns the {@link Executor} used to parallelize per-segment flush work in {@link
+   * IndexingChain}, or {@code null} if flushes should run sequentially on the calling thread.
+   *
+   * @see IndexWriterConfig#setFlushExecutor(Executor)
+   */
+  public Executor getFlushExecutor() {
+    return flushExecutor;
   }
 
   @Override

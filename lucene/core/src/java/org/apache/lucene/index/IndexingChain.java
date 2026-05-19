@@ -26,6 +26,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -47,6 +49,7 @@ import org.apache.lucene.document.StoredValue;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
@@ -273,52 +276,9 @@ final class IndexingChain implements Accountable {
     // aborting on any exception from this method
     Sorter.DocMap sortMap = maybeSortSegment(state);
     int maxDoc = state.segmentInfo.maxDoc();
-    long t0 = System.nanoTime();
-    writeNorms(state, sortMap);
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write norms");
-    }
-    SegmentReadState readState =
-        new SegmentReadState(
-            state.directory,
-            state.segmentInfo,
-            state.fieldInfos,
-            IOContext.DEFAULT,
-            state.segmentSuffix);
 
-    t0 = System.nanoTime();
-    writeDocValues(state, sortMap);
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write docValues");
-    }
-
-    t0 = System.nanoTime();
-    writePoints(state, sortMap);
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write points");
-    }
-
-    t0 = System.nanoTime();
-    vectorValuesConsumer.flush(state, sortMap);
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write vectors");
-    }
-
-    // it's possible all docs hit non-aborting exceptions...
-    t0 = System.nanoTime();
-    storedFieldsConsumer.finish(maxDoc);
-    storedFieldsConsumer.flush(state, sortMap);
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW",
-          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to finish stored fields");
-    }
-
-    t0 = System.nanoTime();
+    // Build the map of fields to flush in the postings phase up-front so the collection cost is
+    // paid once, regardless of whether the per-codec flushes run sequentially or in parallel below.
     Map<String, TermsHashPerField> fieldsToFlush = new HashMap<>();
     for (int i = 0; i < fieldHash.length; i++) {
       PerField perField = fieldHash[i];
@@ -330,29 +290,135 @@ final class IndexingChain implements Accountable {
       }
     }
 
-    try (NormsProducer norms =
-        readState.fieldInfos.hasNorms()
-            ? state.segmentInfo.getCodec().normsFormat().normsProducer(readState)
-            : null) {
-      NormsProducer normsMergeInstance = null;
-      if (norms != null) {
-        // Use the merge instance in order to reuse the same IndexInput for all terms
-        normsMergeInstance = norms.getMergeInstance();
+    Executor flushExecutor = indexWriterConfig.getFlushExecutor();
+    if (flushExecutor == null) {
+      // Sequential path — preserves original upstream behavior when no executor is configured.
+      long t0 = System.nanoTime();
+      writeNorms(state, sortMap);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write norms");
       }
-      termsHash.flush(fieldsToFlush, state, sortMap, normsMergeInstance);
-    }
-    if (infoStream.isEnabled("IW")) {
-      infoStream.message(
-          "IW",
-          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
-              + " ms to write postings and finish vectors");
+      SegmentReadState readState =
+          new SegmentReadState(
+              state.directory,
+              state.segmentInfo,
+              state.fieldInfos,
+              IOContext.DEFAULT,
+              state.segmentSuffix);
+
+      t0 = System.nanoTime();
+      writeDocValues(state, sortMap);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write docValues");
+      }
+
+      t0 = System.nanoTime();
+      writePoints(state, sortMap);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write points");
+      }
+
+      t0 = System.nanoTime();
+      vectorValuesConsumer.flush(state, sortMap);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to write vectors");
+      }
+
+      // it's possible all docs hit non-aborting exceptions...
+      t0 = System.nanoTime();
+      storedFieldsConsumer.finish(maxDoc);
+      storedFieldsConsumer.flush(state, sortMap);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW",
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) + " ms to finish stored fields");
+      }
+
+      t0 = System.nanoTime();
+      try (NormsProducer norms =
+          readState.fieldInfos.hasNorms()
+              ? state.segmentInfo.getCodec().normsFormat().normsProducer(readState)
+              : null) {
+        NormsProducer normsMergeInstance = null;
+        if (norms != null) {
+          // Use the merge instance in order to reuse the same IndexInput for all terms
+          normsMergeInstance = norms.getMergeInstance();
+        }
+        termsHash.flush(fieldsToFlush, state, sortMap, normsMergeInstance);
+      }
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW",
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+                + " ms to write postings and finish vectors");
+      }
+    } else {
+      // Parallel path — five independent per-codec sub-tasks dispatched concurrently via
+      // TaskExecutor.invokeAll. The four codec writers (docValues, points, vectors, stored fields)
+      // operate on disjoint per-field state and write disjoint segment files, so they overlap
+      // freely. The fifth task bundles writeNorms with NormsProducer.open + termsHash.flush:
+      // termsHash reads the norms file via NormsProducer, so writeNorms must complete first, but
+      // those calls are sequential within the same lambda which preserves correctness while
+      // letting the bundle overlap with the other four sub-tasks. TaskExecutor.invokeAll runs one
+      // task on the calling thread, falls back to calling-thread execution on rejection, cancels
+      // remaining tasks on first exception, and aggregates results.
+      long parallelStart = System.nanoTime();
+      List<Callable<Void>> parallelTasks =
+          List.of(
+              () -> {
+                writeDocValues(state, sortMap);
+                return null;
+              },
+              () -> {
+                writePoints(state, sortMap);
+                return null;
+              },
+              () -> {
+                vectorValuesConsumer.flush(state, sortMap);
+                return null;
+              },
+              () -> {
+                storedFieldsConsumer.finish(maxDoc);
+                storedFieldsConsumer.flush(state, sortMap);
+                return null;
+              },
+              () -> {
+                writeNorms(state, sortMap);
+                SegmentReadState readState =
+                    new SegmentReadState(
+                        state.directory,
+                        state.segmentInfo,
+                        state.fieldInfos,
+                        IOContext.DEFAULT,
+                        state.segmentSuffix);
+                try (NormsProducer norms =
+                    readState.fieldInfos.hasNorms()
+                        ? state.segmentInfo.getCodec().normsFormat().normsProducer(readState)
+                        : null) {
+                  NormsProducer normsMergeInstance =
+                      (norms != null) ? norms.getMergeInstance() : null;
+                  termsHash.flush(fieldsToFlush, state, sortMap, normsMergeInstance);
+                }
+                return null;
+              });
+      new TaskExecutor(flushExecutor).invokeAll(parallelTasks);
+      if (infoStream.isEnabled("IW")) {
+        infoStream.message(
+            "IW",
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parallelStart)
+                + " ms to write norms, doc values, points, vectors, stored fields and postings (parallel)");
+      }
     }
 
     // Important to save after asking consumer to flush so
     // consumer can alter the FieldInfo* if necessary.  EG,
     // FreqProxTermsWriter does this with
     // FieldInfo.storePayload.
-    t0 = System.nanoTime();
+    long t0 = System.nanoTime();
     indexWriterConfig
         .getCodec()
         .fieldInfosFormat()

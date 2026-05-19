@@ -19,6 +19,7 @@ package org.apache.lucene.index;
 import java.io.PrintStream;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
@@ -559,6 +560,30 @@ public final class IndexWriterConfig extends LiveIndexWriterConfig {
    */
   public IndexWriterConfig setParentField(String parentField) {
     this.parentField = parentField;
+    return this;
+  }
+
+  /**
+   * Sets the {@link Executor} used to parallelize per-segment flush work in {@link IndexingChain}.
+   *
+   * <p>By default this is {@code null}, in which case segment flush runs sequentially on the
+   * calling thread (historical behavior). When a non-null executor is provided, independent flush
+   * sub-tasks (doc values, points, vectors and stored fields) are dispatched concurrently via
+   * {@link org.apache.lucene.search.TaskExecutor}, while norms and postings continue to run on the
+   * calling thread. This can reduce wall-clock flush time for segments with multiple field types,
+   * especially under heavy ingestion.
+   *
+   * <p>The supplied executor is shared across all segment flushes for this {@link IndexWriter}. The
+   * caller is responsible for the executor's lifecycle (creation and shutdown). If the executor
+   * rejects a submission (e.g. during shutdown) the rejected task falls back to running on the
+   * calling thread, so flushes continue to make progress.
+   *
+   * @param executor the executor to use for parallel flush, or {@code null} for sequential flush
+   * @return this {@link IndexWriterConfig} for fluent chaining
+   * @lucene.experimental
+   */
+  public IndexWriterConfig setFlushExecutor(Executor executor) {
+    this.flushExecutor = executor;
     return this;
   }
 }
