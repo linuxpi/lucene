@@ -996,9 +996,9 @@ final class IndexingChain implements Accountable {
 
   /**
    * Inverts one column straight into its field's postings. A {@link DictionaryColumn} hashes (or,
-   * when tokenized, analyzes) each dictionary entry at most once per batch and records every later
-   * occurrence by term ID; a {@link BinaryColumn} records each value. Postings are identical to the
-   * row-oriented pass's.
+   * when tokenized, analyzes) each dictionary entry once while the same dictionary instance comes
+   * back, and records every later occurrence by term ID; a {@link BinaryColumn} records each value.
+   * Postings are identical to the row-oriented pass's.
    */
   private void invertColumn(int baseDocID, int numDocs, Column column, PerField pf)
       throws IOException {
@@ -1017,17 +1017,7 @@ final class IndexingChain implements Accountable {
     final List<BytesRef> dict = column.dictionary();
     final boolean analyzed = column.fieldType().tokenized();
     final FreqProxTermsWriterPerField postings = (FreqProxTermsWriterPerField) pf.termsHashPerField;
-    final DictionaryTokenTermIDs ids;
-    if (analyzed) {
-      if (pf.dictionaryTokenTermIDs == null) {
-        pf.dictionaryTokenTermIDs = new DictionaryTokenTermIDs();
-      }
-      ids = pf.dictionaryTokenTermIDs;
-      ids.reset(dict);
-    } else {
-      ids = null;
-      postings.startDictionary(dict);
-    }
+    postings.startDictionary(dict, analyzed);
     final OrdinalsTupleCursor cursor = column.tuples();
     int prev = 0;
     int batchDocID;
@@ -1040,9 +1030,9 @@ final class IndexingChain implements Accountable {
       }
       final int docID = baseDocID + batchDocID;
       if (analyzed) {
-        final int[] tokens = ids.tokenTermIDs(ord);
+        final int[] tokens = postings.tokenTermIDs(ord);
         if (tokens == null) {
-          ids.setTokenTermIDs(ord, analyzeEntry(pf, dict.get(ord), docID));
+          postings.setTokenTermIDs(ord, analyzeEntry(pf, dict.get(ord), docID));
         } else {
           for (int termID : tokens) {
             addKnownTerm(pf, termID, docID);
@@ -1080,13 +1070,7 @@ final class IndexingChain implements Accountable {
     try {
       return pf.termsHashPerField.addAndGetTermID(term, docID);
     } catch (MaxBytesLengthExceededException e) {
-      throw new IllegalArgumentException(
-          "Document contains at least one immense term in field=\""
-              + pf.fieldInfo.name
-              + "\" (whose UTF8 encoding is longer than the max length "
-              + IndexWriter.MAX_TERM_LENGTH
-              + ")",
-          e);
+      throw immenseTerm(pf, e);
     } catch (Throwable th) {
       onAbortingException(th);
       throw th;
@@ -1102,17 +1086,22 @@ final class IndexingChain implements Accountable {
     try {
       postings.addByOrd(ord, docID);
     } catch (MaxBytesLengthExceededException e) {
-      throw new IllegalArgumentException(
-          "Document contains at least one immense term in field=\""
-              + pf.fieldInfo.name
-              + "\" (whose UTF8 encoding is longer than the max length "
-              + IndexWriter.MAX_TERM_LENGTH
-              + ")",
-          e);
+      throw immenseTerm(pf, e);
     } catch (Throwable th) {
       onAbortingException(th);
       throw th;
     }
+  }
+
+  private static IllegalArgumentException immenseTerm(
+      PerField pf, MaxBytesLengthExceededException e) {
+    return new IllegalArgumentException(
+        "Document contains at least one immense term in field=\""
+            + pf.fieldInfo.name
+            + "\" (whose UTF8 encoding is longer than the max length "
+            + IndexWriter.MAX_TERM_LENGTH
+            + ")",
+        e);
   }
 
   /**
@@ -1159,36 +1148,6 @@ final class IndexingChain implements Accountable {
       stream.end();
     }
     return termIDs.toArray();
-  }
-
-  /**
-   * Token term IDs of an analyzed {@link DictionaryColumn}'s entries, kept while the same
-   * dictionary instance comes back, so each entry is analyzed once per segment instead of once per
-   * batch. Keyword dictionaries keep their term IDs in {@link FreqProxTermsWriterPerField}.
-   */
-  static final class DictionaryTokenTermIDs {
-    private List<BytesRef> dictionary;
-    // Token term IDs per entry, null = not analyzed yet.
-    private int[][] tokenTermIDs = new int[0][];
-
-    /** Starts a batch over {@code dict}: keeps known IDs if it is the same instance as before. */
-    void reset(List<BytesRef> dict) {
-      if (dictionary != dict) {
-        dictionary = dict;
-        tokenTermIDs = new int[0][];
-      }
-      if (tokenTermIDs.length < dict.size()) {
-        tokenTermIDs = ArrayUtil.growExact(tokenTermIDs, dict.size());
-      }
-    }
-
-    int[] tokenTermIDs(int ord) {
-      return tokenTermIDs[ord];
-    }
-
-    void setTokenTermIDs(int ord, int[] ids) {
-      tokenTermIDs[ord] = ids;
-    }
   }
 
   private static int checkColumnDoc(Column column, int batchDocID, int prev, int numDocs) {
@@ -2055,9 +2014,6 @@ final class IndexingChain implements Accountable {
 
     FieldInvertState invertState;
     TermsHashPerField termsHashPerField;
-
-    /** Term IDs of the last {@link DictionaryColumn} dictionary inverted column by column. */
-    DictionaryTokenTermIDs dictionaryTokenTermIDs;
 
     // Non-null if this field ever had doc values in this
     // segment:

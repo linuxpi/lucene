@@ -45,10 +45,12 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
   /** Set to true if any token had a payload in the current segment. */
   boolean sawPayloads;
 
-  // Column pass over a keyword dictionary: term ID per entry of the last dictionary instance seen,
-  // -1 = not hashed yet. Valid only while this field's terms hash is, so reset() drops it.
+  // Column pass over a dictionary, per entry of the last dictionary instance seen: its term ID if
+  // keyword (-1 = not hashed yet), or its token term IDs if analyzed (null = not analyzed yet).
+  // Valid only while this field's terms hash is, so reset() drops them.
   private List<BytesRef> dictionary;
   private int[] dictTermIDs = new int[0];
+  private int[][] dictTokenTermIDs = new int[0][];
 
   FreqProxTermsWriterPerField(
       FieldInvertState invertState,
@@ -89,17 +91,22 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
   }
 
   /**
-   * Starts a column pass over the keyword dictionary {@code dict}. Term IDs of its entries are kept
-   * while the same, append-only dictionary instance comes back, so each entry is hashed once per
-   * segment instead of once per batch.
+   * Starts a column pass over the dictionary {@code dict}. Term IDs of its entries are kept while
+   * the same, append-only dictionary instance comes back, so each entry is hashed (or analyzed)
+   * once per segment instead of once per batch.
    */
-  void startDictionary(List<BytesRef> dict) {
+  void startDictionary(List<BytesRef> dict, boolean analyzed) {
     if (dictionary != dict) {
       dictionary = dict;
       dictTermIDs = new int[0];
+      dictTokenTermIDs = new int[0][];
     }
     final int size = dict.size();
-    if (dictTermIDs.length < size) {
+    if (analyzed) {
+      if (dictTokenTermIDs.length < size) {
+        dictTokenTermIDs = ArrayUtil.growExact(dictTokenTermIDs, size);
+      }
+    } else if (dictTermIDs.length < size) {
       final int known = dictTermIDs.length;
       dictTermIDs = ArrayUtil.growExact(dictTermIDs, size);
       Arrays.fill(dictTermIDs, known, size, -1);
@@ -119,11 +126,21 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
     }
   }
 
+  /** Token term IDs of analyzed dictionary entry {@code ord}, or null if not analyzed yet. */
+  int[] tokenTermIDs(int ord) {
+    return dictTokenTermIDs[ord];
+  }
+
+  void setTokenTermIDs(int ord, int[] termIDs) {
+    dictTokenTermIDs[ord] = termIDs;
+  }
+
   @Override
   void reset() {
     super.reset();
     dictionary = null;
     dictTermIDs = new int[0];
+    dictTokenTermIDs = new int[0][];
   }
 
   @Override
