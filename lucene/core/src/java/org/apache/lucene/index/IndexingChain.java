@@ -1016,11 +1016,18 @@ final class IndexingChain implements Accountable {
       throws IOException {
     final List<BytesRef> dict = column.dictionary();
     final boolean analyzed = column.fieldType().tokenized();
-    if (pf.dictionaryTermIDs == null) {
-      pf.dictionaryTermIDs = new DictionaryTermIDs();
+    final FreqProxTermsWriterPerField postings = (FreqProxTermsWriterPerField) pf.termsHashPerField;
+    final DictionaryTokenTermIDs ids;
+    if (analyzed) {
+      if (pf.dictionaryTokenTermIDs == null) {
+        pf.dictionaryTokenTermIDs = new DictionaryTokenTermIDs();
+      }
+      ids = pf.dictionaryTokenTermIDs;
+      ids.reset(dict);
+    } else {
+      ids = null;
+      postings.startDictionary(dict);
     }
-    final DictionaryTermIDs ids = pf.dictionaryTermIDs;
-    ids.reset(dict, analyzed);
     final OrdinalsTupleCursor cursor = column.tuples();
     int prev = 0;
     int batchDocID;
@@ -1042,12 +1049,7 @@ final class IndexingChain implements Accountable {
           }
         }
       } else {
-        final int termID = ids.termID(ord);
-        if (termID < 0) {
-          ids.setTermID(ord, addTerm(pf, dict.get(ord), docID));
-        } else {
-          addKnownTerm(pf, termID, docID);
-        }
+        addOrd(pf, postings, ord, docID);
       }
     }
   }
@@ -1077,6 +1079,28 @@ final class IndexingChain implements Accountable {
   private int addTerm(PerField pf, BytesRef term, int docID) throws IOException {
     try {
       return pf.termsHashPerField.addAndGetTermID(term, docID);
+    } catch (MaxBytesLengthExceededException e) {
+      throw new IllegalArgumentException(
+          "Document contains at least one immense term in field=\""
+              + pf.fieldInfo.name
+              + "\" (whose UTF8 encoding is longer than the max length "
+              + IndexWriter.MAX_TERM_LENGTH
+              + ")",
+          e);
+    } catch (Throwable th) {
+      onAbortingException(th);
+      throw th;
+    }
+  }
+
+  /**
+   * Records keyword dictionary entry {@code ord} for {@code docID} through the field's ord map;
+   * handles failures like {@link #addTerm}.
+   */
+  private void addOrd(PerField pf, FreqProxTermsWriterPerField postings, int ord, int docID)
+      throws IOException {
+    try {
+      postings.addByOrd(ord, docID);
     } catch (MaxBytesLengthExceededException e) {
       throw new IllegalArgumentException(
           "Document contains at least one immense term in field=\""
@@ -1138,42 +1162,24 @@ final class IndexingChain implements Accountable {
   }
 
   /**
-   * Term IDs of a {@link DictionaryColumn}'s entries, kept while the same dictionary instance comes
-   * back. A caller that passes the same, append-only dictionary instance in later batches of this
-   * segment gets each entry hashed or analyzed once per segment instead of once per batch.
+   * Token term IDs of an analyzed {@link DictionaryColumn}'s entries, kept while the same
+   * dictionary instance comes back, so each entry is analyzed once per segment instead of once per
+   * batch. Keyword dictionaries keep their term IDs in {@link FreqProxTermsWriterPerField}.
    */
-  static final class DictionaryTermIDs {
+  static final class DictionaryTokenTermIDs {
     private List<BytesRef> dictionary;
-    // Keyword fields: term ID per entry, -1 = not seen yet.
-    private int[] termIDs = new int[0];
-    // Analyzed fields: token term IDs per entry, null = not seen yet.
+    // Token term IDs per entry, null = not analyzed yet.
     private int[][] tokenTermIDs = new int[0][];
 
     /** Starts a batch over {@code dict}: keeps known IDs if it is the same instance as before. */
-    void reset(List<BytesRef> dict, boolean analyzed) {
+    void reset(List<BytesRef> dict) {
       if (dictionary != dict) {
         dictionary = dict;
-        termIDs = new int[0];
         tokenTermIDs = new int[0][];
       }
-      final int size = dict.size();
-      if (analyzed) {
-        if (tokenTermIDs.length < size) {
-          tokenTermIDs = ArrayUtil.growExact(tokenTermIDs, size);
-        }
-      } else if (termIDs.length < size) {
-        final int known = termIDs.length;
-        termIDs = ArrayUtil.growExact(termIDs, size);
-        Arrays.fill(termIDs, known, size, -1);
+      if (tokenTermIDs.length < dict.size()) {
+        tokenTermIDs = ArrayUtil.growExact(tokenTermIDs, dict.size());
       }
-    }
-
-    int termID(int ord) {
-      return termIDs[ord];
-    }
-
-    void setTermID(int ord, int termID) {
-      termIDs[ord] = termID;
     }
 
     int[] tokenTermIDs(int ord) {
@@ -2051,7 +2057,7 @@ final class IndexingChain implements Accountable {
     TermsHashPerField termsHashPerField;
 
     /** Term IDs of the last {@link DictionaryColumn} dictionary inverted column by column. */
-    DictionaryTermIDs dictionaryTermIDs;
+    DictionaryTokenTermIDs dictionaryTokenTermIDs;
 
     // Non-null if this field ever had doc values in this
     // segment:

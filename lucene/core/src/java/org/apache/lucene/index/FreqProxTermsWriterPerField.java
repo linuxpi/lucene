@@ -17,9 +17,12 @@
 package org.apache.lucene.index;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
 import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
 import org.apache.lucene.analysis.tokenattributes.PayloadAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermFrequencyAttribute;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 
 // TODO: break into separate freq and prox writers as
@@ -41,6 +44,11 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
 
   /** Set to true if any token had a payload in the current segment. */
   boolean sawPayloads;
+
+  // Column pass over a keyword dictionary: term ID per entry of the last dictionary instance seen,
+  // -1 = not hashed yet. Valid only while this field's terms hash is, so reset() drops it.
+  private List<BytesRef> dictionary;
+  private int[] dictTermIDs = new int[0];
 
   FreqProxTermsWriterPerField(
       FieldInvertState invertState,
@@ -78,6 +86,44 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
     termFreqAtt = null;
     payloadAttribute = null;
     offsetAttribute = null;
+  }
+
+  /**
+   * Starts a column pass over the keyword dictionary {@code dict}. Term IDs of its entries are kept
+   * while the same, append-only dictionary instance comes back, so each entry is hashed once per
+   * segment instead of once per batch.
+   */
+  void startDictionary(List<BytesRef> dict) {
+    if (dictionary != dict) {
+      dictionary = dict;
+      dictTermIDs = new int[0];
+    }
+    final int size = dict.size();
+    if (dictTermIDs.length < size) {
+      final int known = dictTermIDs.length;
+      dictTermIDs = ArrayUtil.growExact(dictTermIDs, size);
+      Arrays.fill(dictTermIDs, known, size, -1);
+    }
+  }
+
+  /**
+   * Records entry {@code ord} of the dictionary passed to {@link #startDictionary} for {@code
+   * docID}, hashing its bytes only the first time the entry is seen.
+   */
+  void addByOrd(int ord, int docID) throws IOException {
+    final int termID = dictTermIDs[ord];
+    if (termID < 0) {
+      dictTermIDs[ord] = addAndGetTermID(dictionary.get(ord), docID);
+    } else {
+      addByTermID(termID, docID);
+    }
+  }
+
+  @Override
+  void reset() {
+    super.reset();
+    dictionary = null;
+    dictTermIDs = new int[0];
   }
 
   @Override
