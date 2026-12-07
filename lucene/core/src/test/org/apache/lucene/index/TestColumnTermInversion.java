@@ -21,7 +21,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
@@ -36,6 +40,7 @@ import org.apache.lucene.document.column.OrdinalsTupleCursor;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
+import org.apache.lucene.tests.analysis.MockTokenizer;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
@@ -94,10 +99,71 @@ public class TestColumnTermInversion extends LuceneTestCase {
       byte[] immense = new byte[IndexWriter.MAX_TERM_LENGTH + 1];
       ColumnBatch batch =
           batch(2, binary("id", new BytesRef[][] {{new BytesRef("a")}, {new BytesRef(immense)}}));
-      IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> w.addBatch(batch));
+      IllegalArgumentException e =
+          expectThrows(IllegalArgumentException.class, () -> w.addBatch(batch));
       assertTrue(e.getMessage(), e.getMessage().contains("immense term"));
       Document d = new Document();
       d.add(new StringField("id", "b", Field.Store.NO));
+      w.addDocument(d);
+      try (DirectoryReader reader = DirectoryReader.open(w)) {
+        assertEquals("the failed batch's docs are deleted", 1, reader.numDocs());
+      }
+    }
+  }
+
+  public void testAnalyzerFailureFailsTheBatchWithoutAbortingTheWriter() throws IOException {
+    Analyzer failing =
+        new Analyzer() {
+          @Override
+          protected TokenStreamComponents createComponents(String fieldName) {
+            Tokenizer tokenizer = new MockTokenizer(MockTokenizer.WHITESPACE, false);
+            TokenStream stream =
+                new TokenFilter(tokenizer) {
+                  final CharTermAttribute term = addAttribute(CharTermAttribute.class);
+
+                  @Override
+                  public boolean incrementToken() throws IOException {
+                    if (input.incrementToken() == false) {
+                      return false;
+                    }
+                    if ("boom".contentEquals(term)) {
+                      throw new IllegalStateException("analyzer failed on boom");
+                    }
+                    return true;
+                  }
+                };
+            return new TokenStreamComponents(tokenizer, stream);
+          }
+        };
+    try (Directory dir = newDirectory();
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(failing))) {
+      List<BytesRef> entries = List.of(new BytesRef("fine words"), new BytesRef("then boom"));
+      DictionaryColumn column =
+          new DictionaryColumn("body", TEXT, Column.Density.SPARSE, entries) {
+            @Override
+            public OrdinalsTupleCursor tuples() {
+              return new OrdinalsTupleCursor() {
+                int doc = -1;
+
+                @Override
+                public int nextDoc() {
+                  return ++doc < 2 ? doc : DocIdSetIterator.NO_MORE_DOCS;
+                }
+
+                @Override
+                public int ordValue() {
+                  return doc;
+                }
+              };
+            }
+          };
+      IllegalStateException e =
+          expectThrows(IllegalStateException.class, () -> w.addBatch(batch(2, column)));
+      assertTrue(e.getMessage(), e.getMessage().contains("boom"));
+      assertNull("the writer must not be aborted", w.getTragicException());
+      assertTrue(w.isOpen());
+      Document d = new Document();
+      d.add(new Field("body", "fine again", TEXT));
       w.addDocument(d);
       try (DirectoryReader reader = DirectoryReader.open(w)) {
         assertEquals("the failed batch's docs are deleted", 1, reader.numDocs());
@@ -170,8 +236,7 @@ public class TestColumnTermInversion extends LuceneTestCase {
             boolean asDictionary =
                 fv.name().equals("id") == false && fv.type().indexOptions() == IndexOptions.DOCS;
             if (asDictionary) {
-              columns.add(
-                  dictionary(fv, from, n, sharedDicts ? dicts.get(f) : new Dictionary()));
+              columns.add(dictionary(fv, from, n, sharedDicts ? dicts.get(f) : new Dictionary()));
             } else if (fv.type().tokenized() == false) {
               columns.add(binary(fv, from, n));
             } else {
@@ -331,7 +396,10 @@ public class TestColumnTermInversion extends LuceneTestCase {
     };
   }
 
-  /** Per doc: one value from {@code cardinality} (none for 1 in {@code sparse}, up to {@code extra} more). */
+  /**
+   * Per doc: one value from {@code cardinality} (none for 1 in {@code sparse}, up to {@code extra}
+   * more).
+   */
   private static String[][] values(Random r, int numDocs, int cardinality, int sparse, int extra) {
     String[][] out = new String[numDocs][];
     for (int doc = 0; doc < numDocs; doc++) {
@@ -356,9 +424,13 @@ public class TestColumnTermInversion extends LuceneTestCase {
     return out;
   }
 
-  /** Short sentences from a small vocabulary, with repeated tokens, so dictionary entries repeat. */
+  /**
+   * Short sentences from a small vocabulary, with repeated tokens, so dictionary entries repeat.
+   */
   private static String[][] sentences(Random r, int numDocs) {
-    String[] words = {"get", "post", "cart", "login", "ok", "slow", "retry", "cache", "hit", "miss"};
+    String[] words = {
+      "get", "post", "cart", "login", "ok", "slow", "retry", "cache", "hit", "miss"
+    };
     String[][] out = new String[numDocs][];
     for (int doc = 0; doc < numDocs; doc++) {
       StringBuilder sb = new StringBuilder();

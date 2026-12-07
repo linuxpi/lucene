@@ -973,9 +973,10 @@ final class IndexingChain implements Accountable {
 
   /**
    * Whether {@code column} is inverted column by column ({@link #invertColumn}) instead of in the
-   * row-oriented pass: an untokenized, DOCS-only field without norms, stored values or term vectors,
-   * given as a {@link DictionaryColumn} or a {@link BinaryColumn}. Such a field needs no per-document
-   * state (no norms, no positions, no term vectors), so its postings can be fed directly.
+   * row-oriented pass: an untokenized, DOCS-only field without norms, stored values or term
+   * vectors, given as a {@link DictionaryColumn} or a {@link BinaryColumn}. Such a field needs no
+   * per-document state (no norms, no positions, no term vectors), so its postings can be fed
+   * directly.
    */
   private static boolean invertsByColumn(Column column, IndexableFieldType fieldType, PerField pf) {
     final boolean termsOrAnalyzedDictionary =
@@ -1005,64 +1006,77 @@ final class IndexingChain implements Accountable {
     pf.invertState.setAttributeSource(null);
     terms.startColumn();
     int prev = 0;
-    try {
-      if (column instanceof DictionaryColumn dictCol) {
-        final List<BytesRef> dict = dictCol.dictionary();
-        final boolean analyzed = column.fieldType().tokenized();
-        int[] termIDs = pf.columnDictionary == dict ? pf.columnTermIDs : null;
-        int[][] tokenTermIDs = pf.columnDictionary == dict ? pf.columnTokenTermIDs : null;
-        if (termIDs == null || termIDs.length < dict.size()) {
-          final int known = termIDs == null ? 0 : termIDs.length;
-          termIDs = termIDs == null ? new int[dict.size()] : ArrayUtil.growExact(termIDs, dict.size());
-          Arrays.fill(termIDs, known, termIDs.length, -1);
-          if (analyzed) {
-            tokenTermIDs =
-                tokenTermIDs == null
-                    ? new int[dict.size()][]
-                    : ArrayUtil.growExact(tokenTermIDs, dict.size());
-          }
+    if (column instanceof DictionaryColumn dictCol) {
+      final List<BytesRef> dict = dictCol.dictionary();
+      final boolean analyzed = column.fieldType().tokenized();
+      int[] termIDs = pf.columnDictionary == dict ? pf.columnTermIDs : null;
+      int[][] tokenTermIDs = pf.columnDictionary == dict ? pf.columnTokenTermIDs : null;
+      if (analyzed) {
+        // An analyzed field keeps the term ids of each entry's tokens; termIDs stays unused.
+        if (tokenTermIDs == null || tokenTermIDs.length < dict.size()) {
+          tokenTermIDs =
+              tokenTermIDs == null
+                  ? new int[dict.size()][]
+                  : ArrayUtil.growExact(tokenTermIDs, dict.size());
         }
-        pf.columnDictionary = dict;
-        pf.columnTermIDs = termIDs;
-        pf.columnTokenTermIDs = tokenTermIDs;
-        final OrdinalsTupleCursor cursor = dictCol.tuples();
-        int batchDocID;
-        while ((batchDocID = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-          prev = checkColumnDoc(column, batchDocID, prev, numDocs);
-          final int ord = cursor.ordValue();
-          if (ord < 0 || ord >= dict.size()) {
-            throw new IllegalArgumentException(
-                "DictionaryColumn \"" + column.name() + "\" returned out-of-range ordinal " + ord);
-          }
-          final int docID = baseDocID + batchDocID;
-          if (analyzed) {
-            final int[] tokens = tokenTermIDs[ord];
-            if (tokens == null) {
-              tokenTermIDs[ord] = analyzeEntry(pf, dict.get(ord), docID);
-            } else {
-              for (int termID : tokens) {
-                terms.addByTermID(termID, docID);
-              }
-            }
-          } else if (termIDs[ord] < 0) {
-            termIDs[ord] = terms.addAndGetTermID(dict.get(ord), docID);
+      } else if (termIDs == null || termIDs.length < dict.size()) {
+        final int known = termIDs == null ? 0 : termIDs.length;
+        termIDs =
+            termIDs == null ? new int[dict.size()] : ArrayUtil.growExact(termIDs, dict.size());
+        Arrays.fill(termIDs, known, termIDs.length, -1);
+      }
+      pf.columnDictionary = dict;
+      pf.columnTermIDs = termIDs;
+      pf.columnTokenTermIDs = tokenTermIDs;
+      final OrdinalsTupleCursor cursor = dictCol.tuples();
+      int batchDocID;
+      while ((batchDocID = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+        prev = checkColumnDoc(column, batchDocID, prev, numDocs);
+        final int ord = cursor.ordValue();
+        if (ord < 0 || ord >= dict.size()) {
+          throw new IllegalArgumentException(
+              "DictionaryColumn \"" + column.name() + "\" returned out-of-range ordinal " + ord);
+        }
+        final int docID = baseDocID + batchDocID;
+        if (analyzed) {
+          final int[] tokens = tokenTermIDs[ord];
+          if (tokens == null) {
+            tokenTermIDs[ord] = analyzeEntry(pf, dict.get(ord), docID);
           } else {
-            terms.addByTermID(termIDs[ord], docID);
+            for (int termID : tokens) {
+              addByTermID(terms, termID, docID);
+            }
           }
-        }
-      } else {
-        final ObjectTupleCursor<BytesRef> cursor = ((BinaryColumn) column).tuples();
-        int batchDocID;
-        while ((batchDocID = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-          prev = checkColumnDoc(column, batchDocID, prev, numDocs);
-          final BytesRef value = cursor.value();
-          if (value == null) {
-            throw new IllegalArgumentException(
-                "BinaryColumn \"" + column.name() + "\" returned a null value");
-          }
-          terms.addAndGetTermID(value, baseDocID + batchDocID);
+        } else if (termIDs[ord] < 0) {
+          termIDs[ord] = addAndGetTermID(pf, dict.get(ord), docID);
+        } else {
+          addByTermID(terms, termIDs[ord], docID);
         }
       }
+    } else {
+      final ObjectTupleCursor<BytesRef> cursor = ((BinaryColumn) column).tuples();
+      int batchDocID;
+      while ((batchDocID = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+        prev = checkColumnDoc(column, batchDocID, prev, numDocs);
+        final BytesRef value = cursor.value();
+        if (value == null) {
+          throw new IllegalArgumentException(
+              "BinaryColumn \"" + column.name() + "\" returned a null value");
+        }
+        addAndGetTermID(pf, value, baseDocID + batchDocID);
+      }
+    }
+  }
+
+  /**
+   * Adds {@code term} to {@code pf}'s postings for {@code docID} and returns its term ID. Like the
+   * row-oriented pass, only a failure while writing into the terms hash aborts the writer: an
+   * immense term is rejected with an {@link IllegalArgumentException}, and errors from column
+   * cursors or the analyzer just fail the batch.
+   */
+  private int addAndGetTermID(PerField pf, BytesRef term, int docID) throws IOException {
+    try {
+      return pf.termsHashPerField.addAndGetTermID(term, docID);
     } catch (MaxBytesLengthExceededException e) {
       throw new IllegalArgumentException(
           "Document contains at least one immense term in field=\""
@@ -1071,8 +1085,16 @@ final class IndexingChain implements Accountable {
               + IndexWriter.MAX_TERM_LENGTH
               + ")",
           e);
-    } catch (IllegalArgumentException e) {
-      throw e;
+    } catch (Throwable th) {
+      onAbortingException(th);
+      throw th;
+    }
+  }
+
+  /** Records a known term ID for {@code docID}; a failure here aborts the writer. */
+  private void addByTermID(TermsHashPerField terms, int termID, int docID) throws IOException {
+    try {
+      terms.addByTermID(termID, docID);
     } catch (Throwable th) {
       onAbortingException(th);
       throw th;
@@ -1084,7 +1106,7 @@ final class IndexingChain implements Accountable {
    * returns their term IDs, so other documents with the same entry reuse them without analysis.
    * Applies the row-oriented pass's token checks that matter without positions or offsets.
    */
-  private static int[] analyzeEntry(PerField pf, BytesRef value, int docID) throws IOException {
+  private int[] analyzeEntry(PerField pf, BytesRef value, int docID) throws IOException {
     int[] termIDs = new int[8];
     int n = 0;
     try (TokenStream stream = pf.analyzer.tokenStream(pf.fieldInfo.name, value.utf8ToString())) {
@@ -1110,7 +1132,7 @@ final class IndexingChain implements Accountable {
         if (n == termIDs.length) {
           termIDs = ArrayUtil.grow(termIDs, n + 1);
         }
-        termIDs[n++] = pf.termsHashPerField.addAndGetTermID(termAtt.getBytesRef(), docID);
+        termIDs[n++] = addAndGetTermID(pf, termAtt.getBytesRef(), docID);
       }
       stream.end();
     }
@@ -1983,10 +2005,11 @@ final class IndexingChain implements Accountable {
     TermsHashPerField termsHashPerField;
 
     /**
-     * Column-oriented inversion: the last {@link DictionaryColumn} dictionary instance this field was
-     * inverted from, and the term IDs (or, when analyzed, per-entry token term IDs) of its entries so
-     * far. A caller that passes the same, append-only dictionary instance in later batches of this
-     * segment gets each entry hashed or analyzed once per segment instead of once per batch.
+     * Column-oriented inversion: the last {@link DictionaryColumn} dictionary instance this field
+     * was inverted from, and the term IDs (or, when analyzed, per-entry token term IDs) of its
+     * entries so far. A caller that passes the same, append-only dictionary instance in later
+     * batches of this segment gets each entry hashed or analyzed once per segment instead of once
+     * per batch.
      */
     List<BytesRef> columnDictionary;
 
