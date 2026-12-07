@@ -73,6 +73,14 @@ final class FreqProxTermsWriterPerField extends TermsHashPerField {
   }
 
   @Override
+  void startColumn() {
+    super.startColumn();
+    termFreqAtt = null;
+    payloadAttribute = null;
+    offsetAttribute = null;
+  }
+
+  @Override
   boolean start(IndexableField f, boolean first) {
     super.start(f, first);
     termFreqAtt = fieldState.termFreqAttribute;
