@@ -528,6 +528,47 @@ public class TestColumnBatchDictionaryColumn extends LuceneTestCase {
     dir.close();
   }
 
+  /**
+   * A caller may hand the same list instance to later batches after changing its entries. Term IDs
+   * cached for the earlier batch must not be reused, or docs would be posted under stale terms.
+   */
+  public void testInvertedDictionaryListReusedAcrossBatches() throws IOException {
+    Directory dir = newDirectory();
+    IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());
+
+    FieldType stringType = new FieldType();
+    stringType.setIndexOptions(IndexOptions.DOCS);
+    stringType.setOmitNorms(true);
+    stringType.setTokenized(false);
+    stringType.freeze();
+
+    List<BytesRef> dict = new ArrayList<>(List.of(new BytesRef("blue"), new BytesRef("red")));
+    w.addBatch(
+        simpleBatch(
+            2,
+            new ArrayDictionaryColumn(
+                "tag", stringType, dict, new int[] {0, 1}, new int[] {0, 1})));
+
+    // Same list instance, same size, different entries.
+    dict.set(0, new BytesRef("green"));
+    dict.set(1, new BytesRef("blue"));
+    w.addBatch(
+        simpleBatch(
+            2,
+            new ArrayDictionaryColumn(
+                "tag", stringType, dict, new int[] {0, 1}, new int[] {0, 1})));
+
+    DirectoryReader r = DirectoryReader.open(w);
+    IndexSearcher searcher = new IndexSearcher(r);
+    assertEquals(1, searcher.count(new TermQuery(new Term("tag", "green"))));
+    assertEquals(2, searcher.count(new TermQuery(new Term("tag", "blue"))));
+    assertEquals(1, searcher.count(new TermQuery(new Term("tag", "red"))));
+
+    r.close();
+    w.close();
+    dir.close();
+  }
+
   public void testInvertedWithSortedDocValues() throws IOException {
     Directory dir = newDirectory();
     IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());

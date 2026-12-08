@@ -996,9 +996,9 @@ final class IndexingChain implements Accountable {
 
   /**
    * Inverts one column straight into its field's postings. A {@link DictionaryColumn} hashes (or,
-   * when tokenized, analyzes) each dictionary entry once while the same dictionary instance comes
-   * back, and records every later occurrence by term ID; a {@link BinaryColumn} records each value.
-   * Postings are identical to the row-oriented pass's.
+   * when tokenized, analyzes) each dictionary entry at most once per batch, and records every later
+   * occurrence by term ID; a {@link BinaryColumn} records each value. Postings are identical to the
+   * row-oriented pass's.
    */
   private void invertColumn(int baseDocID, int numDocs, Column column, PerField pf)
       throws IOException {
