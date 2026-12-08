@@ -199,6 +199,87 @@ public class TestColumnTermInversion extends LuceneTestCase {
     }
   }
 
+  /**
+   * The bulk shape of a columnar ingest with fallback rows: a batch, then rows that went to the
+   * per-document mapper (they repeat batch terms and carry a field the batch never had), then the
+   * next batch, whose dictionaries reference terms the row path added first.
+   */
+  public void testFallbackRowsBetweenBatches() throws IOException {
+    int first = 97;
+    int fallback = 3;
+    int next = 50;
+    int numDocs = first + fallback + next;
+    String[] codes = {"200", "404", "500"};
+    String[] colors = {"red", "blue"};
+    String[][] status = new String[numDocs][];
+    String[][] color = new String[numDocs][];
+    String[][] msg = new String[numDocs][];
+    for (int doc = 0; doc < numDocs; doc++) {
+      // the fallback rows all say 404, the code the first batch already has
+      status[doc] = new String[] {doc >= first && doc < first + fallback ? "404" : codes[doc % 3]};
+      // color appears first on the fallback rows ("red" only there), then in the next batch
+      color[doc] =
+          doc < first
+              ? new String[0]
+              : doc < first + fallback ? new String[] {"red"} : new String[] {colors[doc % 2]};
+      msg[doc] = new String[] {doc % 2 == 0 ? "get cart ok" : "post login slow"};
+    }
+    List<FieldValues> fields =
+        List.of(
+            new FieldValues("status", KEYWORD, status),
+            new FieldValues("color", KEYWORD, color),
+            new FieldValues("msg", TEXT, msg));
+
+    Analyzer analyzer = new StandardAnalyzer();
+    long seed = random().nextLong();
+    try (Directory rowDir = newDirectory();
+        Directory colDir = newDirectory()) {
+      try (IndexWriter w = new IndexWriter(rowDir, config(analyzer, seed))) {
+        for (int doc = 0; doc < numDocs; doc++) {
+          w.addDocument(document(fields, doc));
+        }
+      }
+      // one dictionary per field for the writer, shared by both batches, as LuceneColumnBatch does
+      List<Dictionary> dicts = List.of(new Dictionary(), new Dictionary(), new Dictionary());
+      try (IndexWriter w = new IndexWriter(colDir, config(analyzer, seed))) {
+        w.addBatch(columnsOf(fields, dicts, 0, first));
+        for (int doc = first; doc < first + fallback; doc++) {
+          w.addDocument(document(fields, doc));
+        }
+        w.addBatch(columnsOf(fields, dicts, first + fallback, next));
+      }
+      try (DirectoryReader row = DirectoryReader.open(rowDir);
+          DirectoryReader col = DirectoryReader.open(colDir)) {
+        assertReaderEquals("batch, fallback rows, batch vs addDocument", row, col);
+        assertEquals(numDocs, col.numDocs());
+        int withRed = 0;
+        for (String[] v : color) {
+          withRed += v.length > 0 && v[0].equals("red") ? 1 : 0;
+        }
+        // 3 fallback rows plus the even rows of the next batch, where "red" comes by term id
+        assertEquals(withRed, col.docFreq(new Term("color", "red")));
+        int with404 = 0;
+        for (String[] v : status) {
+          with404 += v[0].equals("404") ? 1 : 0;
+        }
+        assertEquals(with404, col.docFreq(new Term("status", "404")));
+      }
+      TestUtil.checkIndex(colDir);
+    }
+  }
+
+  private static ColumnBatch columnsOf(
+      List<FieldValues> fields, List<Dictionary> dicts, int from, int n) {
+    List<Column> columns = new ArrayList<>();
+    for (int f = 0; f < fields.size(); f++) {
+      DictionaryColumn c = dictionary(fields.get(f), from, n, dicts.get(f));
+      if (c != null) {
+        columns.add(c);
+      }
+    }
+    return batch(n, columns.toArray(new Column[0]));
+  }
+
   // ---------------------------------------------------------------- helpers
 
   /**
